@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -529,5 +530,71 @@ func TestOrphansSingleFileAndSplit(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join("_yaml", "apps", "a-b-ns.yaml")); err != nil {
 		t.Errorf("neighbouring output should have been kept: %v", err)
+	}
+}
+
+func TestParseFileNested(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "nested.cue")
+	writeCue(t, file, `package kube
+
+top: {apiVersion: "v1", kind: "Namespace", metadata: name: "top"}
+objects: {
+	ns: {apiVersion: "v1", kind: "Namespace", metadata: name: "nested"}
+	deep: "my-cm": {apiVersion: "v1", kind: "ConfigMap", metadata: name: "deep"}
+}
+list: [
+	{apiVersion: "v1", kind: "Namespace", metadata: name: "first"},
+	{apiVersion: "v1", kind: "Namespace", metadata: name: "second"},
+]
+// Manifest-like structs inside a manifest are part of it, not their own.
+release: {apiVersion: "helm.toolkit.fluxcd.io/v2", kind: "HelmRelease", spec: chartRef: {apiVersion: "v1", kind: "OCIRepository"}}
+settings: {replicas: 3, name: string}
+`)
+
+	h := Handler{Manifests: make(map[string][]Manifest)}
+	if err := h.parseFile(file); err != nil {
+		t.Fatalf("parseFile returned error: %v", err)
+	}
+	var got []string
+	for _, m := range h.Manifests[file] {
+		got = append(got, m.Name)
+	}
+	want := []string{"top", "objects-ns", "objects-deep-my-cm", "list-0", "list-1", "release"}
+	if !slices.Equal(got, want) {
+		t.Errorf("manifests = %v, want %v", got, want)
+	}
+}
+
+func TestParseFileNestedError(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "broken.cue")
+	writeCue(t, file, `package kube
+
+objects: ns: {apiVersion: "v1", kind: "Namespace", metadata: name: string}
+`)
+
+	h := Handler{Manifests: make(map[string][]Manifest)}
+	err := h.parseFile(file)
+	if err == nil {
+		t.Fatal("expected error for non-concrete nested manifest")
+	}
+	if !strings.Contains(err.Error(), "objects-ns") {
+		t.Errorf("error should name the manifest, got: %v", err)
+	}
+}
+
+func TestParseFileOutsideModule(t *testing.T) {
+	file, err := filepath.Abs("testdata/apps/podinfo.cue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The module is found from the file's directory, not the current one.
+	t.Chdir(t.TempDir())
+
+	h := Handler{Manifests: make(map[string][]Manifest)}
+	if err := h.parseFile(file); err != nil {
+		t.Fatalf("parseFile returned error: %v", err)
+	}
+	if got := len(h.Manifests[file]); got != 3 {
+		t.Errorf("expected 3 manifests, got %d", got)
 	}
 }

@@ -61,6 +61,15 @@ core.#Namespace & {
 }
 ```
 
+Manifests can also be nested inside structs or lists; anything with both an
+`apiVersion` and a `kind` is exported, and nothing inside a manifest is treated
+as a separate one. With `--split`, nested manifests are named after their path,
+e.g. `objects: ns: {...}` in `app.cue` becomes `app-objects-ns.yaml`.
+
+Each Cue file is evaluated on its own, not together with the other files in its
+package, so a file cannot reference values from a sibling file. To share values
+between files, put them in a separate package in the same module and import it.
+
 ### Straight out
 
 Just point it at a file (or directory), and it'll print all the Cue files that are
