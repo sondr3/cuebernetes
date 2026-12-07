@@ -125,9 +125,9 @@ The repository doubles as an action that downloads a release binary, verifies
 its checksum and runs it. It supports Linux and macOS runners.
 
 ```yaml
-- uses: sondr3/cuebernetes@main
+- uses: sondr3/cuebernetes@v0.2.0
   with:
-    version: v0.1.0
+    version: v0.2.0
     dir: clusters
     args: --check
 ```
