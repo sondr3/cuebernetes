@@ -45,16 +45,19 @@ func walkDirIgnores(d fs.DirEntry) error {
 
 func findCueFiles(path string) ([]string, error) {
 	var files []string
-	err := filepath.WalkDir(path, func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		err = walkDirIgnores(d)
-		if err != nil {
-			return err
+		// The ignore rules only apply below the root: an explicitly requested
+		// path like ".." or ".github" must still be walked.
+		if p != path {
+			if err := walkDirIgnores(d); err != nil {
+				return err
+			}
 		}
-		if !d.IsDir() && filepath.Ext(path) == ".cue" {
-			files = append(files, path)
+		if !d.IsDir() && filepath.Ext(p) == ".cue" {
+			files = append(files, p)
 		}
 		return nil
 	})
@@ -89,13 +92,7 @@ func isManifest(v cue.Value) (bool, error) {
 
 func handleYaml(value cue.Value) ([]byte, error) {
 	encoder := kyaml.Encoder{Compact: false}
-	val, err := encoder.Marshal(value)
-	if err != nil {
-		return nil, err
-	}
-
-	val = bytes.ReplaceAll(val, []byte("\t"), []byte("  "))
-	return val, nil
+	return encoder.Marshal(value)
 }
 
 func (h *Handler) parseFile(file string) error {
@@ -131,7 +128,11 @@ func (h *Handler) parseFile(file string) error {
 			return err
 		}
 		for iter.Next() {
-			label := iter.Selector().String()
+			sel := iter.Selector()
+			label := sel.String()
+			if sel.LabelType() == cue.StringLabel {
+				label = sel.Unquoted()
+			}
 			v := iter.Value()
 			ok, err := isManifest(v)
 			if err != nil {
@@ -254,6 +255,9 @@ func run(path, out, mode string, split, check bool) error {
 	files, err := findCueFiles(path)
 	if err != nil {
 		return err
+	}
+	if len(files) == 0 {
+		return fmt.Errorf("no CUE files found in %s", path)
 	}
 	handler := Handler{Manifests: make(map[string][]Manifest)}
 	var errs []error
