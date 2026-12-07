@@ -7,7 +7,10 @@ branding:
 
 inputs:
   version:
-    description: version to download
+    description: >-
+      release tag to download, e.g. v0.1.0. Defaults to the latest release; set
+      it explicitly for reproducible runs, since pinning the action itself does
+      not pin the binary
     required: false
     default: latest
   dir:
@@ -24,7 +27,11 @@ runs:
   steps:
     - name: Download binary
       shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
       run: |
+        set -euo pipefail
+
         if [[ "$RUNNER_OS" == "Linux" ]]; then
           OS="Linux"
         elif [[ "$RUNNER_OS" == "macOS" ]]; then
@@ -45,15 +52,41 @@ runs:
           exit 1
         fi
 
-        VERSION_PATH=${{ inputs.version != 'latest' && format('download/{0}', inputs.version) || 'latest/download' }}
-        URL="https://github.com/sondr3/cuebernetes/releases/${VERSION_PATH}/cuebernetes_${OS}_${ARCH}.tar.gz"
+        REPO="https://github.com/sondr3/cuebernetes"
+        if [[ "$VERSION" == "latest" ]]; then
+          # The latest release redirects to its tag; resolve it so the binary
+          # and its checksums are guaranteed to come from the same release.
+          TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$REPO/releases/latest")"
+          TAG="${TAG##*/}"
+        else
+          TAG="$VERSION"
+        fi
 
-        echo "Downloading from: $URL"
-        curl -L -o cuebernetes.tar.gz "$URL"
-        tar xzf cuebernetes.tar.gz cuebernetes
+        ASSET="cuebernetes_${OS}_${ARCH}.tar.gz"
+        CHECKSUMS="cuebernetes_${TAG#v}_checksums.txt"
+
+        cd "$(mktemp -d)"
+        echo "Downloading $ASSET from $REPO/releases/download/$TAG"
+        curl -fsSL -o "$ASSET" "$REPO/releases/download/$TAG/$ASSET"
+        curl -fsSL -o "$CHECKSUMS" "$REPO/releases/download/$TAG/$CHECKSUMS"
+
+        if ! grep " $ASSET\$" "$CHECKSUMS" > expected; then
+          echo "No checksum found for $ASSET in $CHECKSUMS"
+          exit 1
+        fi
+        if command -v sha256sum > /dev/null; then
+          sha256sum -c expected
+        else
+          shasum -a 256 -c expected
+        fi
+
+        tar xzf "$ASSET" cuebernetes
         sudo mv cuebernetes /usr/local/bin
-        rm cuebernetes.tar.gz
 
     - name: Run cuebernetes
       shell: bash
-      run: cuebernetes ${{ inputs.args }} ${{ inputs.dir }}
+      env:
+        ARGS: ${{ inputs.args }}
+        DIR: ${{ inputs.dir }}
+      # ARGS is intentionally unquoted so it splits into separate arguments.
+      run: cuebernetes $ARGS "$DIR"

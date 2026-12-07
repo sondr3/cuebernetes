@@ -6,7 +6,7 @@ githubactions.#Workflow & {
 	name: "pipeline"
 	on: {
 		push: branches: ["main"]
-		pull_request: {}
+		pull_request:      {}
 		workflow_dispatch: {}
 	}
 	jobs: pipeline: {
@@ -14,8 +14,16 @@ githubactions.#Workflow & {
 		steps: [
 			{uses: "actions/checkout@v7"},
 			{
-				uses: "actions/setup-go@v6"
+				uses: "actions/setup-go@v7"
 				with: "go-version-file": "go.mod"
+			},
+			{
+				name: "Cache CUE modules"
+				uses: "actions/cache@v5"
+				with: {
+					path: "~/.cache/cue"
+					key:  "cue-${{ hashFiles('cue.mod/module.cue') }}"
+				}
 			},
 			{
 				name: "Format"
@@ -32,6 +40,11 @@ githubactions.#Workflow & {
 			{
 				name: "Test"
 				run:  "go test -v ./..."
+			},
+			{
+				name: "Check workflows are up to date"
+				uses: "sondr3/execuetion@v0.1.0"
+				env: GITHUB_TOKEN: "${{ github.token }}"
 			},
 		]
 	}
