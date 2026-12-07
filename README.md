@@ -13,7 +13,13 @@
 # Quickstart
 
 ```sh
-git clone github.com/sondr3/cuebernetes
+go install github.com/sondr3/cuebernetes@latest
+```
+
+Or build it from source:
+
+```sh
+git clone https://github.com/sondr3/cuebernetes
 cd cuebernetes
 go install .
 ```

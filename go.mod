@@ -1,4 +1,4 @@
-module cuebernetes
+module github.com/sondr3/cuebernetes
 
 go 1.26.0
 

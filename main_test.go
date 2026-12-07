@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"io/fs"
@@ -596,5 +597,72 @@ func TestParseFileOutsideModule(t *testing.T) {
 	}
 	if got := len(h.Manifests[file]); got != 3 {
 		t.Errorf("expected 3 manifests, got %d", got)
+	}
+}
+
+func TestOutputEndsWithNewline(t *testing.T) {
+	h := Handler{Manifests: make(map[string][]Manifest)}
+	file := "testdata/apps/podinfo.cue"
+	if err := h.parseFile(file); err != nil {
+		t.Fatalf("parseFile returned error: %v", err)
+	}
+	for _, split := range []bool{false, true} {
+		outputs, err := h.outputFiles("_yaml", split)
+		if err != nil {
+			t.Fatalf("outputFiles returned error: %v", err)
+		}
+		for _, output := range outputs {
+			if !bytes.HasPrefix(output.Value, []byte(headerPrefix)) {
+				t.Errorf("%s is missing the generated header", output.Path)
+			}
+			if !bytes.HasSuffix(output.Value, []byte("}\n")) || bytes.HasSuffix(output.Value, []byte("\n\n")) {
+				t.Errorf("%s should end with exactly one newline", output.Path)
+			}
+		}
+	}
+	if got := h.Print(); !strings.HasSuffix(got, "}\n") || strings.Contains(got, "\n\n") {
+		t.Errorf("Print output should have no blank lines and end with one newline")
+	}
+}
+
+func TestSplitNakedManifest(t *testing.T) {
+	file := "testdata/infrastructure/controllers/cert-manager-files/cert-manager-namespace.cue"
+	h := &Handler{Manifests: make(map[string][]Manifest)}
+	if err := h.parseFile(file); err != nil {
+		t.Fatalf("parseFile returned error: %v", err)
+	}
+	got := outputPaths(t, h, "_yaml", true)
+	want := filepath.Join("_yaml", "testdata/infrastructure/controllers/cert-manager-files/cert-manager-namespace.yaml")
+	if len(got) != 1 || got[0] != want {
+		t.Errorf("got %v, want [%s]", got, want)
+	}
+}
+
+func TestSplitCollision(t *testing.T) {
+	h := Handler{Manifests: map[string][]Manifest{
+		"a.cue":   {{Name: "b-c", Value: []byte("{}")}},
+		"a-b.cue": {{Name: "C", Value: []byte("{}")}},
+	}}
+	_, err := h.outputFiles("_yaml", true)
+	if err == nil {
+		t.Fatal("expected error for colliding split file names")
+	}
+	if !strings.Contains(err.Error(), filepath.Join("_yaml", "a-b-c.yaml")) {
+		t.Errorf("error should name the colliding path, got: %v", err)
+	}
+	if _, err := h.outputFiles("_yaml", false); err != nil {
+		t.Errorf("unexpected error without split: %v", err)
+	}
+}
+
+func TestCheckFixHint(t *testing.T) {
+	h := nsHandler("", "test.cue")
+	out := filepath.Join(t.TempDir(), "output")
+	err := h.Check(out, true)
+	if err == nil {
+		t.Fatal("expected error when output files are missing")
+	}
+	if want := "'--mode write --split --out " + out + "'"; !strings.Contains(err.Error(), want) {
+		t.Errorf("error missing hint %q, got: %v", want, err)
 	}
 }
