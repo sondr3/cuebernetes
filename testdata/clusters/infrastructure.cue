@@ -22,8 +22,8 @@ kustomize.#Kustomization & {
 		patches: [{
 			patch: """
 				- op: replace
-					path: /spec/acme/server
-					value: https://acme-staging-v02.api.letsencrypt.org/directory
+				  path: /spec/acme/server
+				  value: https://acme-staging-v02.api.letsencrypt.org/directory
 				"""
 			target: {
 				kind: "ClusterIssuer"

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"sigs.k8s.io/yaml"
 )
 
 var update = flag.Bool("update", false, "update golden files")
@@ -284,22 +286,100 @@ func TestCheckSplit(t *testing.T) {
 	}
 }
 
-func TestHandleYamlNoTabs(t *testing.T) {
+func writeCue(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatalf("failed to create dir: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("failed to write %s: %v", path, err)
+	}
+}
+
+func TestParseFilePreservesTabsInStrings(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "tabs.cue")
+	writeCue(t, file, `package kube
+
+cm: {apiVersion: "v1", kind: "ConfigMap", metadata: name: "c", data: {
+	single: "a\tb"
+	multi:  "line1\n\tindented\nline3"
+}}
+`)
+
 	h := Handler{Manifests: make(map[string][]Manifest)}
-	err := h.parseFile("testdata/clusters/infrastructure.cue")
-	if err != nil {
+	if err := h.parseFile(file); err != nil {
 		t.Fatalf("parseFile returned error: %v", err)
 	}
-
-	manifests, ok := h.Manifests["testdata/clusters/infrastructure.cue"]
-	if !ok {
-		t.Fatal("no manifests found for infrastructure.cue")
+	manifests := h.Manifests[file]
+	if len(manifests) != 1 {
+		t.Fatalf("expected 1 manifest, got %d", len(manifests))
 	}
 
-	for _, m := range manifests {
-		if strings.Contains(string(m.Value), "\t") {
-			t.Errorf("manifest %q contains tabs", m.Name)
-		}
+	var got struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := yaml.Unmarshal(manifests[0].Value, &got); err != nil {
+		t.Fatalf("output is not valid YAML: %v\n%s", err, manifests[0].Value)
+	}
+	if got.Data["single"] != "a\tb" {
+		t.Errorf("single = %q, want %q", got.Data["single"], "a\tb")
+	}
+	if want := "line1\n\tindented\nline3"; got.Data["multi"] != want {
+		t.Errorf("multi = %q, want %q", got.Data["multi"], want)
+	}
+}
+
+func TestParseFileQuotedLabel(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "quoted.cue")
+	writeCue(t, file, `package kube
+
+"my-app": {apiVersion: "v1", kind: "Namespace", metadata: name: "a"}
+`)
+
+	h := Handler{Manifests: make(map[string][]Manifest)}
+	if err := h.parseFile(file); err != nil {
+		t.Fatalf("parseFile returned error: %v", err)
+	}
+	manifests := h.Manifests[file]
+	if len(manifests) != 1 {
+		t.Fatalf("expected 1 manifest, got %d", len(manifests))
+	}
+	if manifests[0].Name != "my-app" {
+		t.Errorf("Name = %q, want %q", manifests[0].Name, "my-app")
+	}
+}
+
+func TestFindCueFilesHiddenRoot(t *testing.T) {
+	dir := t.TempDir()
+	hidden := filepath.Join(dir, ".hidden")
+	writeCue(t, filepath.Join(hidden, "a.cue"), "package kube\n")
+	writeCue(t, filepath.Join(hidden, ".nested", "b.cue"), "package kube\n")
+	writeCue(t, filepath.Join(dir, "sub", "c.cue"), "package kube\n")
+
+	// A hidden directory given explicitly is walked, but hidden directories
+	// below it are still skipped.
+	files, err := findCueFiles(hidden)
+	if err != nil {
+		t.Fatalf("findCueFiles returned error: %v", err)
+	}
+	if len(files) != 1 || files[0] != filepath.Join(hidden, "a.cue") {
+		t.Errorf("expected only a.cue, got %v", files)
+	}
+
+	// ".." as the root must not be treated as a hidden directory.
+	t.Chdir(filepath.Join(dir, "sub"))
+	files, err = findCueFiles("..")
+	if err != nil {
+		t.Fatalf("findCueFiles returned error: %v", err)
+	}
+	if len(files) != 1 || files[0] != filepath.Join("..", "sub", "c.cue") {
+		t.Errorf("expected only ../sub/c.cue, got %v", files)
+	}
+}
+
+func TestRunNoCueFiles(t *testing.T) {
+	if err := run(t.TempDir(), "_yaml", "print", false, true); err == nil {
+		t.Fatal("expected error when no CUE files are found")
 	}
 }
 
