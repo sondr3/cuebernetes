@@ -518,14 +518,14 @@ func run(path, out, mode string, split, check bool) error {
 	return nil
 }
 
-func main() {
+func newApp() *cli.Command {
 	var path string
 	var out string
 	var mode string
 	var split bool
 	var check bool
 
-	app := &cli.Command{
+	return &cli.Command{
 		Name:                  "cuebernetes",
 		Usage:                 "Convert CUE Kubernetes manifests to YAML",
 		Description:           "cuebernetes is a tool for converting Cue based k8s files to YAML",
@@ -607,8 +607,10 @@ func main() {
 			return run(path, out, mode, split, check)
 		},
 	}
+}
 
-	if err := app.Run(context.Background(), os.Args); err != nil {
+func main() {
+	if err := newApp().Run(context.Background(), os.Args); err != nil {
 		log.Fatal(err)
 	}
 }

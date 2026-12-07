@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -664,5 +666,334 @@ func TestCheckFixHint(t *testing.T) {
 	}
 	if want := "'--mode write --split --out " + out + "'"; !strings.Contains(err.Error(), want) {
 		t.Errorf("error missing hint %q, got: %v", want, err)
+	}
+}
+
+const (
+	nsCue     = "package kube\n\nns: {apiVersion: \"v1\", kind: \"Namespace\", metadata: name: \"a\"}\n"
+	cmCue     = "package kube\n\ncm: {apiVersion: \"v1\", kind: \"ConfigMap\", metadata: name: \"b\"}\n"
+	brokenCue = "package kube\n\nns: {apiVersion: \"v1\", kind: \"Namespace\", metadata: name: string}\n"
+)
+
+// captureOutput runs fn and returns what it wrote to stdout and stderr.
+func captureOutput(t *testing.T, fn func()) (stdout, stderr string) {
+	t.Helper()
+	capture := func(target **os.File) func() string {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		orig := *target
+		*target = w
+		done := make(chan string)
+		go func() {
+			b, _ := io.ReadAll(r)
+			done <- string(b)
+		}()
+		return func() string {
+			*target = orig
+			_ = w.Close()
+			return <-done
+		}
+	}
+	restoreOut, restoreErr := capture(&os.Stdout), capture(&os.Stderr)
+	defer func() {
+		stdout, stderr = restoreOut(), restoreErr()
+	}()
+	fn()
+	return
+}
+
+// project creates a directory of CUE files and makes it the current one.
+func project(t *testing.T, files map[string]string) {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	for name, content := range files {
+		writeCue(t, name, content)
+	}
+}
+
+func TestRunPrint(t *testing.T) {
+	project(t, map[string]string{"apps/a.cue": nsCue, "apps/b.cue": cmCue})
+
+	var err error
+	stdout, _ := captureOutput(t, func() { err = run("apps", defaultOut, "print", false, false) })
+	if err != nil {
+		t.Fatalf("run returned error: %v", err)
+	}
+	want := header(filepath.Join("apps", "a.cue")) + `{
+  apiVersion: "v1",
+  kind: "Namespace",
+  metadata: {
+    name: "a",
+  },
+}
+---
+` + header(filepath.Join("apps", "b.cue")) + `{
+  apiVersion: "v1",
+  kind: "ConfigMap",
+  metadata: {
+    name: "b",
+  },
+}
+`
+	if stdout != want {
+		t.Errorf("unexpected output\n--- got ---\n%s\n--- want ---\n%s", stdout, want)
+	}
+	if _, err := os.Stat(defaultOut); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("print mode should not write files: %v", err)
+	}
+}
+
+func TestRunWriteAndCheck(t *testing.T) {
+	project(t, map[string]string{"apps/a.cue": nsCue, "apps/b.cue": cmCue})
+	output := filepath.Join(defaultOut, "apps", "a.yaml")
+
+	var err error
+	captureOutput(t, func() { err = run("apps", defaultOut, "write", false, true) })
+	if err == nil {
+		t.Fatal("expected check to fail before anything is written")
+	}
+	if _, statErr := os.Stat(output); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Errorf("check must not write files even with mode write: %v", statErr)
+	}
+
+	stdout, _ := captureOutput(t, func() { err = run("apps", defaultOut, "write", false, false) })
+	if err != nil {
+		t.Fatalf("run returned error: %v", err)
+	}
+	if !strings.Contains(stdout, "Wrote 2 file(s)") {
+		t.Errorf("unexpected output: %q", stdout)
+	}
+	content, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatalf("output file not written: %v", err)
+	}
+	if !strings.HasPrefix(string(content), header(filepath.Join("apps", "a.cue"))) {
+		t.Errorf("output missing header: %q", content)
+	}
+
+	captureOutput(t, func() { err = run("apps", defaultOut, "print", false, true) })
+	if err != nil {
+		t.Errorf("check returned error for up to date files: %v", err)
+	}
+
+	// Changing a source makes its output stale.
+	writeCue(t, filepath.Join("apps", "a.cue"), strings.Replace(nsCue, `"a"`, `"changed"`, 1))
+	captureOutput(t, func() { err = run("apps", defaultOut, "print", false, true) })
+	if err == nil || !strings.Contains(err.Error(), output+": out of date") {
+		t.Errorf("expected %s to be out of date, got: %v", output, err)
+	}
+}
+
+func TestRunSingleFile(t *testing.T) {
+	project(t, map[string]string{"apps/a.cue": nsCue, "apps/b.cue": cmCue})
+
+	var err error
+	stdout, _ := captureOutput(t, func() { err = run(filepath.Join("apps", "b.cue"), defaultOut, "print", false, false) })
+	if err != nil {
+		t.Fatalf("run returned error: %v", err)
+	}
+	if !strings.Contains(stdout, "ConfigMap") || strings.Contains(stdout, "Namespace") {
+		t.Errorf("expected only b.cue to be printed, got:\n%s", stdout)
+	}
+}
+
+func TestRunReportsAllErrors(t *testing.T) {
+	project(t, map[string]string{
+		"a.cue": brokenCue,
+		"b.cue": "package kube\n\nns: {apiVersion: \"v1\", kind: \"Namespace\"} & {kind: \"Pod\"}\n",
+		"c.cue": nsCue,
+		"d.cue": "this is not cue {\n",
+	})
+
+	var err error
+	stdout, _ := captureOutput(t, func() { err = run(".", defaultOut, "write", false, false) })
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	for _, file := range []string{"a.cue", "b.cue", "d.cue"} {
+		if !strings.Contains(err.Error(), file) {
+			t.Errorf("error should mention %s, got: %v", file, err)
+		}
+	}
+	if stdout != "" {
+		t.Errorf("nothing should be printed on error, got: %q", stdout)
+	}
+	if _, err := os.Stat(defaultOut); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("nothing should be written when a file fails: %v", err)
+	}
+}
+
+func TestRunWarnsAboutFilesWithoutManifests(t *testing.T) {
+	project(t, map[string]string{"a.cue": nsCue, "settings.cue": "package kube\n\nreplicas: 3\n"})
+
+	var err error
+	_, stderr := captureOutput(t, func() { err = run(".", defaultOut, "print", false, false) })
+	if err != nil {
+		t.Fatalf("run returned error: %v", err)
+	}
+	if !strings.Contains(stderr, "no manifests found in settings.cue") {
+		t.Errorf("expected warning for settings.cue, got: %q", stderr)
+	}
+	if strings.Contains(stderr, "a.cue") {
+		t.Errorf("unexpected warning for a.cue: %q", stderr)
+	}
+}
+
+func TestRunNonexistentPath(t *testing.T) {
+	project(t, nil)
+	if err := run("missing", defaultOut, "print", false, false); err == nil {
+		t.Fatal("expected error for nonexistent path")
+	}
+}
+
+func TestCLI(t *testing.T) {
+	project(t, map[string]string{"apps/a.cue": nsCue + "cm: {apiVersion: \"v1\", kind: \"ConfigMap\", metadata: name: \"b\"}\n"})
+	cli := func(args ...string) (string, error) {
+		var err error
+		stdout, _ := captureOutput(t, func() {
+			err = newApp().Run(context.Background(), append([]string{"cuebernetes"}, args...))
+		})
+		return stdout, err
+	}
+
+	// Defaults: print the current directory.
+	stdout, err := cli()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.HasPrefix(stdout, header(filepath.Join("apps", "a.cue"))) {
+		t.Errorf("unexpected default output: %q", stdout)
+	}
+
+	if _, err := cli("--mode", "bogus", "apps"); err == nil || !strings.Contains(err.Error(), "invalid mode") {
+		t.Errorf("expected invalid mode error, got: %v", err)
+	}
+
+	if _, err := cli("-c", "-s", "-o", "gen", "apps"); err == nil || !strings.Contains(err.Error(), "--mode write --split --out gen") {
+		t.Errorf("expected check to fail with a fix hint, got: %v", err)
+	}
+	if _, err := cli("-m", "write", "-s", "-o", "gen", "apps"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, name := range []string{"a-ns.yaml", "a-cm.yaml"} {
+		if _, err := os.Stat(filepath.Join("gen", "apps", name)); err != nil {
+			t.Errorf("expected %s to be written: %v", name, err)
+		}
+	}
+	if _, err := cli("--check", "--split", "--out", "gen", "apps"); err != nil {
+		t.Errorf("check returned error for up to date files: %v", err)
+	}
+	// The same sources checked without --split expect a different layout.
+	if _, err := cli("--check", "--out", "gen", "apps"); err == nil {
+		t.Error("expected check without --split to fail against split output")
+	}
+}
+
+func TestParseFileNonConcrete(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+	}{
+		{"named field", brokenCue},
+		{"naked export", "package kube\n\napiVersion: \"v1\"\nkind: \"Namespace\"\nmetadata: name: string\n"},
+		{"conflicting values", "package kube\n\nns: {apiVersion: \"v1\", kind: \"Namespace\"} & {kind: \"Pod\"}\n"},
+		{"list element", "package kube\n\nlist: [{apiVersion: \"v1\", kind: \"Namespace\", metadata: name: string}]\n"},
+		{"unresolved field", "package kube\n\n_base: {}\nvalue: _base.missing\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "broken.cue")
+			writeCue(t, file, tt.content)
+
+			h := Handler{Manifests: make(map[string][]Manifest)}
+			err := h.parseFile(file)
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if !strings.Contains(err.Error(), file) {
+				t.Errorf("error should name the file, got: %v", err)
+			}
+			if len(h.Manifests) != 0 {
+				t.Errorf("no manifests should be collected, got %v", h.Manifests)
+			}
+		})
+	}
+}
+
+func TestParseFileIgnoresNonManifests(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "mixed.cue")
+	writeCue(t, file, `package kube
+
+#Schema: {name: string}
+_hidden: {apiVersion: "v1", kind: "Namespace", metadata: name: "hidden"}
+settings: {replicas: 3, name: string, tags: ["a", "b"]}
+onlyKind: {kind: "Namespace"}
+ns: {apiVersion: "v1", kind: "Namespace", metadata: name: _hidden.metadata.name}
+`)
+
+	h := Handler{Manifests: make(map[string][]Manifest)}
+	if err := h.parseFile(file); err != nil {
+		t.Fatalf("parseFile returned error: %v", err)
+	}
+	manifests := h.Manifests[file]
+	if len(manifests) != 1 || manifests[0].Name != "ns" {
+		t.Fatalf("expected only ns, got %v", manifests)
+	}
+	if !strings.Contains(string(manifests[0].Value), `name: "hidden"`) {
+		t.Errorf("hidden reference not resolved:\n%s", manifests[0].Value)
+	}
+}
+
+func TestOutputRelOutsideRoot(t *testing.T) {
+	dir := t.TempDir()
+	writeCue(t, filepath.Join(dir, "root", "a.cue"), nsCue)
+	writeCue(t, filepath.Join(dir, "elsewhere", "b.cue"), nsCue)
+	t.Chdir(filepath.Join(dir, "root"))
+
+	// A file that is neither below the current directory nor below the root
+	// has no sensible place in the output directory.
+	h := nsHandler(".", filepath.Join("..", "elsewhere", "b.cue"))
+	if _, err := h.outputFiles(defaultOut, false); err == nil {
+		t.Fatal("expected error for a file outside the root")
+	}
+}
+
+func TestWriteAndCheckErrors(t *testing.T) {
+	t.Chdir(t.TempDir())
+	h := nsHandler("", "test.cue")
+
+	// The output directory is an existing file.
+	if err := os.WriteFile("blocked", nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Write("blocked", false); err == nil {
+		t.Error("expected Write to fail when the output directory is a file")
+	}
+
+	// An expected output file is a directory, so it cannot be read or written.
+	if err := os.MkdirAll(filepath.Join("out", "test.yaml"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Check("out", false); err == nil || strings.Contains(err.Error(), "not up to date") {
+		t.Errorf("expected Check to return the read error, got: %v", err)
+	}
+	if err := h.Write("out", false); err == nil {
+		t.Error("expected Write to fail when an output path is a directory")
+	}
+}
+
+func TestBuildVersion(t *testing.T) {
+	orig := version
+	t.Cleanup(func() { version = orig })
+
+	version = "1.2.3"
+	if got := buildVersion(); got != "1.2.3" {
+		t.Errorf("buildVersion() = %q, want the injected version", got)
+	}
+	version = "dev"
+	if got := buildVersion(); got == "" {
+		t.Error("buildVersion() should never be empty")
 	}
 }
