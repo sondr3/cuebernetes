@@ -119,6 +119,22 @@ files that start with the `# DO NOT EDIT -- generated from` header, and that
 were generated from a source inside the path you pointed it at, are considered;
 anything else in the output directory is left alone.
 
+## GitHub Action
+
+The repository doubles as an action that downloads a release binary, verifies
+its checksum and runs it. It supports Linux and macOS runners.
+
+```yaml
+- uses: sondr3/cuebernetes@main
+  with:
+    version: v0.1.0
+    dir: clusters
+    args: --check
+```
+
+Set `version` to a release tag for reproducible runs; it defaults to the latest
+release, and pinning the action itself does not pin the binary it downloads.
+
 # License
 
 Apache.
