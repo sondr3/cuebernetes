@@ -41,7 +41,7 @@
         run: "go test -v ./...",
       }, {
         name: "Check workflows are up to date",
-        uses: "sondr3/execuetion@e87741110d3947240a9f94bfd332c99875e7ff2b", # v0.1.0
+        uses: "sondr3/execuetion@1d3679034dd20e32d6c27dd60ff4b38d953df709", # v0.2.1
         env: {
           GITHUB_TOKEN: "${{ github.token }}",
         },

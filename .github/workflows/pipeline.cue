@@ -43,7 +43,7 @@ githubactions.#Workflow & {
 			},
 			{
 				name: "Check workflows are up to date"
-				uses: "sondr3/execuetion@v0.1.0"
+				uses: "sondr3/execuetion@v0.2.1"
 				env: GITHUB_TOKEN: "${{ github.token }}"
 			},
 		]
