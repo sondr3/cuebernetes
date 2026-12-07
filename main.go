@@ -104,37 +104,36 @@ func handleYaml(value cue.Value) ([]byte, error) {
 	return encoder.Marshal(value)
 }
 
-func (h *Handler) parseFile(file string) error {
-	ctx := cuecontext.New()
-	instances := load.Instances([]string{file}, nil)
-	values, err := ctx.BuildInstances(instances)
+// collectManifests walks v and gathers every manifest in it, descending into
+// structs and lists until a manifest is found. Nested manifests are named
+// after their path, e.g. "objects-ns" or "list-0".
+func collectManifests(v cue.Value, name string, manifests *[]Manifest) []error {
+	ok, err := isManifest(v)
 	if err != nil {
-		return fmt.Errorf("building CUE instances for %s: %w", file, err)
+		return []error{fmt.Errorf("%s: %w", name, err)}
+	}
+	if ok {
+		val, err := handleYaml(v)
+		if err != nil {
+			return []error{fmt.Errorf("%s: %w", name, err)}
+		}
+		*manifests = append(*manifests, Manifest{Name: name, Value: val})
+		return nil
+	}
+
+	child := func(label string) string {
+		if name == "" {
+			return label
+		}
+		return name + "-" + label
 	}
 
 	var errs []error
-	for _, value := range values {
-		ok, err := isManifest(value)
+	switch v.IncompleteKind() {
+	case cue.StructKind:
+		iter, err := v.Fields()
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", file, err))
-			continue
-		}
-		if ok {
-			val, err := handleYaml(value)
-			if err != nil {
-				return err
-			}
-			name := strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
-			h.Manifests[file] = append(h.Manifests[file], Manifest{
-				Name:  name,
-				Value: val,
-			})
-			continue
-		}
-
-		iter, err := value.Fields()
-		if err != nil {
-			return err
+			return []error{fmt.Errorf("%s: %w", name, err)}
 		}
 		for iter.Next() {
 			sel := iter.Selector()
@@ -142,23 +141,54 @@ func (h *Handler) parseFile(file string) error {
 			if sel.LabelType() == cue.StringLabel {
 				label = sel.Unquoted()
 			}
-			v := iter.Value()
-			ok, err := isManifest(v)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("%s: %s: %w", file, label, err))
-				continue
-			}
-			if ok {
-				val, err := handleYaml(v)
-				if err != nil {
-					return err
-				}
-				h.Manifests[file] = append(h.Manifests[file], Manifest{
-					Name:  label,
-					Value: val,
-				})
-			}
+			errs = append(errs, collectManifests(iter.Value(), child(label), manifests)...)
 		}
+	case cue.ListKind:
+		iter, err := v.List()
+		if err != nil {
+			return []error{fmt.Errorf("%s: %w", name, err)}
+		}
+		for i := 0; iter.Next(); i++ {
+			errs = append(errs, collectManifests(iter.Value(), child(fmt.Sprint(i)), manifests)...)
+		}
+	case cue.BottomKind:
+		if err := v.Err(); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+		}
+	}
+	return errs
+}
+
+func (h *Handler) parseFile(file string) error {
+	// Load relative to the file's own directory, so the CUE module is found
+	// from where the file lives rather than from the current directory.
+	ctx := cuecontext.New()
+	instances := load.Instances([]string{filepath.Base(file)}, &load.Config{Dir: filepath.Dir(file)})
+	values, err := ctx.BuildInstances(instances)
+	if err != nil {
+		return fmt.Errorf("building CUE instances for %s: %w", file, err)
+	}
+
+	var errs []error
+	for _, value := range values {
+		var manifests []Manifest
+		ok, err := isManifest(value)
+		switch {
+		case err != nil:
+			errs = append(errs, err)
+		case ok:
+			// A file that is a single manifest is named after the file.
+			name := strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
+			errs = append(errs, collectManifests(value, name, &manifests)...)
+		default:
+			errs = append(errs, collectManifests(value, "", &manifests)...)
+		}
+		if len(manifests) > 0 {
+			h.Manifests[file] = append(h.Manifests[file], manifests...)
+		}
+	}
+	for i, err := range errs {
+		errs[i] = fmt.Errorf("%s: %w", file, err)
 	}
 	return errors.Join(errs...)
 }
