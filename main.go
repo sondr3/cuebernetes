@@ -2,10 +2,6 @@ package main
 
 import (
 	"bytes"
-
-	"sigs.k8s.io/yaml/kyaml"
-)
-import (
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 
@@ -21,9 +18,27 @@ import (
 	"cuelang.org/go/cue/load"
 	docs "github.com/urfave/cli-docs/v3"
 	"github.com/urfave/cli/v3"
+	"sigs.k8s.io/yaml/kyaml"
 )
 
+const defaultOut = "_yaml"
+
+// version is set by goreleaser at release time.
+var version = "dev"
+
+func buildVersion() string {
+	if version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return version
+}
+
 type Manifest struct {
+	// Name is the path of the manifest within its file, e.g. "objects-ns". It
+	// is empty when the file as a whole is the manifest.
 	Name  string
 	Value []byte
 }
@@ -108,14 +123,21 @@ func handleYaml(value cue.Value) ([]byte, error) {
 // structs and lists until a manifest is found. Nested manifests are named
 // after their path, e.g. "objects-ns" or "list-0".
 func collectManifests(v cue.Value, name string, manifests *[]Manifest) []error {
+	wrap := func(err error) []error {
+		if name == "" {
+			return []error{err}
+		}
+		return []error{fmt.Errorf("%s: %w", name, err)}
+	}
+
 	ok, err := isManifest(v)
 	if err != nil {
-		return []error{fmt.Errorf("%s: %w", name, err)}
+		return wrap(err)
 	}
 	if ok {
 		val, err := handleYaml(v)
 		if err != nil {
-			return []error{fmt.Errorf("%s: %w", name, err)}
+			return wrap(err)
 		}
 		*manifests = append(*manifests, Manifest{Name: name, Value: val})
 		return nil
@@ -133,7 +155,7 @@ func collectManifests(v cue.Value, name string, manifests *[]Manifest) []error {
 	case cue.StructKind:
 		iter, err := v.Fields()
 		if err != nil {
-			return []error{fmt.Errorf("%s: %w", name, err)}
+			return wrap(err)
 		}
 		for iter.Next() {
 			sel := iter.Selector()
@@ -146,14 +168,14 @@ func collectManifests(v cue.Value, name string, manifests *[]Manifest) []error {
 	case cue.ListKind:
 		iter, err := v.List()
 		if err != nil {
-			return []error{fmt.Errorf("%s: %w", name, err)}
+			return wrap(err)
 		}
 		for i := 0; iter.Next(); i++ {
 			errs = append(errs, collectManifests(iter.Value(), child(fmt.Sprint(i)), manifests)...)
 		}
 	case cue.BottomKind:
 		if err := v.Err(); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+			errs = append(errs, wrap(err)...)
 		}
 	}
 	return errs
@@ -172,17 +194,7 @@ func (h *Handler) parseFile(file string) error {
 	var errs []error
 	for _, value := range values {
 		var manifests []Manifest
-		ok, err := isManifest(value)
-		switch {
-		case err != nil:
-			errs = append(errs, err)
-		case ok:
-			// A file that is a single manifest is named after the file.
-			name := strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
-			errs = append(errs, collectManifests(value, name, &manifests)...)
-		default:
-			errs = append(errs, collectManifests(value, "", &manifests)...)
-		}
+		errs = append(errs, collectManifests(value, "", &manifests)...)
 		if len(manifests) > 0 {
 			h.Manifests[file] = append(h.Manifests[file], manifests...)
 		}
@@ -197,10 +209,11 @@ func StringifyManifests(file string, manifests []Manifest) string {
 	var b strings.Builder
 	b.WriteString(header(file))
 	for i, manifest := range manifests {
-		b.Write(manifest.Value)
-		if i != len(manifests)-1 {
-			b.WriteString("\n---\n")
+		if i > 0 {
+			b.WriteString("---\n")
 		}
+		b.Write(manifest.Value)
+		b.WriteString("\n")
 	}
 	return b.String()
 }
@@ -218,10 +231,10 @@ func (h *Handler) Print() string {
 	var b strings.Builder
 	files := h.sortedFiles()
 	for i, file := range files {
-		b.WriteString(StringifyManifests(file, h.Manifests[file]))
-		if i != len(files)-1 {
-			b.WriteString("\n---\n")
+		if i > 0 {
+			b.WriteString("---\n")
 		}
+		b.WriteString(StringifyManifests(file, h.Manifests[file]))
 	}
 	return b.String()
 }
@@ -279,6 +292,17 @@ func outputRel(root, path string) (string, error) {
 
 func (h *Handler) outputFiles(out string, split bool) ([]OutputFile, error) {
 	var outputs []OutputFile
+	// Two manifests must never end up in the same file, e.g. field "b-c" of
+	// a.cue and field "c" of a-b.cue when splitting.
+	writers := make(map[string]string)
+	add := func(path, source string, value []byte) error {
+		if other, ok := writers[path]; ok {
+			return fmt.Errorf("%s and %s would both be written to %s", other, source, path)
+		}
+		writers[path] = source
+		outputs = append(outputs, OutputFile{Path: path, Value: value})
+		return nil
+	}
 	for _, file := range h.sortedFiles() {
 		manifests := h.Manifests[file]
 		rel, err := outputRel(h.root(), file)
@@ -288,16 +312,17 @@ func (h *Handler) outputFiles(out string, split bool) ([]OutputFile, error) {
 		base := filepath.Join(out, strings.TrimSuffix(rel, filepath.Ext(rel)))
 		if split {
 			for _, manifest := range manifests {
-				outputs = append(outputs, OutputFile{
-					Path:  base + "-" + strings.ToLower(manifest.Name) + ".yaml",
-					Value: append([]byte(header(file)), manifest.Value...),
-				})
+				path, source := base+".yaml", file
+				if manifest.Name != "" {
+					path = base + "-" + strings.ToLower(manifest.Name) + ".yaml"
+					source = file + ": " + manifest.Name
+				}
+				if err := add(path, source, []byte(StringifyManifests(file, []Manifest{manifest}))); err != nil {
+					return nil, err
+				}
 			}
-		} else {
-			outputs = append(outputs, OutputFile{
-				Path:  base + ".yaml",
-				Value: []byte(StringifyManifests(file, manifests)),
-			})
+		} else if err := add(base+".yaml", file, []byte(StringifyManifests(file, manifests))); err != nil {
+			return nil, err
 		}
 	}
 	return outputs, nil
@@ -443,7 +468,14 @@ func (h *Handler) Check(out string, split bool) error {
 		stale = append(stale, fmt.Sprintf("%s: orphaned", orphan))
 	}
 	if len(stale) > 0 {
-		return fmt.Errorf("%d file(s) not up to date, rerun with '--mode write' to fix:\n%s", len(stale), strings.Join(stale, "\n"))
+		fix := "--mode write"
+		if split {
+			fix += " --split"
+		}
+		if out != defaultOut {
+			fix += " --out " + out
+		}
+		return fmt.Errorf("%d file(s) not up to date, rerun with '%s' to fix:\n%s", len(stale), fix, strings.Join(stale, "\n"))
 	}
 	return nil
 }
@@ -476,7 +508,7 @@ func run(path, out, mode string, split, check bool) error {
 	}
 	switch mode {
 	case "print":
-		fmt.Println(handler.Print())
+		fmt.Print(handler.Print())
 	case "write":
 		err := handler.Write(out, split)
 		if err != nil {
@@ -497,7 +529,7 @@ func main() {
 		Name:                  "cuebernetes",
 		Usage:                 "Convert CUE Kubernetes manifests to YAML",
 		Description:           "cuebernetes is a tool for converting Cue based k8s files to YAML",
-		Version:               "0.1.0",
+		Version:               buildVersion(),
 		EnableShellCompletion: true,
 		Suggest:               true,
 
@@ -546,8 +578,8 @@ func main() {
 				Name:        "out",
 				Aliases:     []string{"o"},
 				Usage:       "Directory to output files to",
-				Value:       "_yaml",
-				DefaultText: "_yaml",
+				Value:       defaultOut,
+				DefaultText: defaultOut,
 				Destination: &out,
 			},
 			&cli.BoolFlag{
@@ -559,7 +591,7 @@ func main() {
 			&cli.BoolFlag{
 				Name:        "check",
 				Aliases:     []string{"c"},
-				Usage:       `Verify that the generated files are up to date without writing them`,
+				Usage:       `Verify that the files --mode write would produce are up to date, without writing them (--mode is ignored)`,
 				Destination: &check,
 			},
 		},
