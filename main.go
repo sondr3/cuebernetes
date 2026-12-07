@@ -29,7 +29,16 @@ type Manifest struct {
 }
 
 type Handler struct {
+	// Root is the file or directory the manifests were collected from. An
+	// empty Root means the current directory.
+	Root      string
 	Manifests map[string][]Manifest
+}
+
+const headerPrefix = "# DO NOT EDIT -- generated from "
+
+func header(file string) string {
+	return headerPrefix + file + "\n"
 }
 
 func walkDirIgnores(d fs.DirEntry) error {
@@ -156,7 +165,7 @@ func (h *Handler) parseFile(file string) error {
 
 func StringifyManifests(file string, manifests []Manifest) string {
 	var b strings.Builder
-	_, _ = fmt.Fprintf(&b, "# DO NOT EDIT -- generated from %s\n", file)
+	b.WriteString(header(file))
 	for i, manifest := range manifests {
 		b.Write(manifest.Value)
 		if i != len(manifests)-1 {
@@ -192,16 +201,66 @@ type OutputFile struct {
 	Value []byte
 }
 
-func (h *Handler) outputFiles(out string, split bool) []OutputFile {
+func (h *Handler) root() string {
+	if h.Root == "" {
+		return "."
+	}
+	return h.Root
+}
+
+// outputRel returns where path belongs below the output directory. Paths
+// inside the current directory keep their position relative to it, so that
+// writing to "." puts the output next to its source. Paths outside of it are
+// placed relative to root instead, so they can never escape the output
+// directory.
+func outputRel(root, path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	if rel, err := filepath.Rel(cwd, abs); err == nil && filepath.IsLocal(rel) {
+		return rel, nil
+	}
+
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(absRoot)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		absRoot = filepath.Dir(absRoot)
+	}
+	rel, err := filepath.Rel(absRoot, abs)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("%s is not inside %s", path, root)
+	}
+	return rel, nil
+}
+
+func (h *Handler) outputFiles(out string, split bool) ([]OutputFile, error) {
 	var outputs []OutputFile
 	for _, file := range h.sortedFiles() {
 		manifests := h.Manifests[file]
-		base := filepath.Join(out, strings.TrimSuffix(file, filepath.Ext(file)))
+		rel, err := outputRel(h.root(), file)
+		if err != nil {
+			return nil, err
+		}
+		base := filepath.Join(out, strings.TrimSuffix(rel, filepath.Ext(rel)))
 		if split {
 			for _, manifest := range manifests {
 				outputs = append(outputs, OutputFile{
 					Path:  base + "-" + strings.ToLower(manifest.Name) + ".yaml",
-					Value: manifest.Value,
+					Value: append([]byte(header(file)), manifest.Value...),
 				})
 			}
 		} else {
@@ -211,15 +270,106 @@ func (h *Handler) outputFiles(out string, split bool) []OutputFile {
 			})
 		}
 	}
-	return outputs
+	return outputs, nil
+}
+
+// generatedFrom reports which CUE file a YAML file was generated from, if it
+// carries the generated header.
+func generatedFrom(path string) (string, bool) {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	rest, ok := bytes.CutPrefix(content, []byte(headerPrefix))
+	if !ok {
+		return "", false
+	}
+	source, _, _ := bytes.Cut(rest, []byte("\n"))
+	return string(source), true
+}
+
+// orphans finds previously generated files that the current sources no longer
+// produce, e.g. after a CUE file or field was removed or renamed. Only files
+// carrying the generated header, and generated from a source below Root, are
+// considered.
+func (h *Handler) orphans(out string, outputs []OutputFile) ([]string, error) {
+	root := h.root()
+	info, err := os.Stat(root)
+	if err != nil {
+		return nil, err
+	}
+	single := !info.IsDir()
+
+	rel, err := outputRel(root, root)
+	if err != nil {
+		return nil, err
+	}
+	scope := filepath.Join(out, rel)
+	if single {
+		scope = filepath.Dir(scope)
+	}
+	if _, err := os.Stat(scope); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+
+	expected := make(map[string]bool, len(outputs))
+	for _, output := range outputs {
+		expected[filepath.Clean(output.Path)] = true
+	}
+
+	var orphans []string
+	err = filepath.WalkDir(scope, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if p == scope {
+				return nil
+			}
+			if single {
+				return filepath.SkipDir
+			}
+			return walkDirIgnores(d)
+		}
+		if filepath.Ext(p) != ".yaml" || expected[p] {
+			return nil
+		}
+		source, ok := generatedFrom(p)
+		if !ok {
+			return nil
+		}
+		if single {
+			if source != root {
+				return nil
+			}
+		} else if r, err := filepath.Rel(root, source); err != nil || !filepath.IsLocal(r) {
+			return nil
+		}
+		orphans = append(orphans, p)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return orphans, nil
 }
 
 func (h *Handler) Write(out string, split bool) error {
-	if err := os.MkdirAll(out, 0755); err != nil {
+	outputs, err := h.outputFiles(out, split)
+	if err != nil {
+		return err
+	}
+	orphans, err := h.orphans(out, outputs)
+	if err != nil {
 		return err
 	}
 
-	for _, output := range h.outputFiles(out, split) {
+	if err := os.MkdirAll(out, 0755); err != nil {
+		return err
+	}
+	for _, output := range outputs {
 		if err := os.MkdirAll(filepath.Dir(output.Path), 0755); err != nil {
 			return err
 		}
@@ -227,14 +377,24 @@ func (h *Handler) Write(out string, split bool) error {
 			return err
 		}
 	}
+	for _, orphan := range orphans {
+		if err := os.Remove(orphan); err != nil {
+			return err
+		}
+		fmt.Printf("Removed orphaned file %s\n", orphan)
+	}
 
-	fmt.Printf("Wrote %d file(s)\n", len(h.Manifests))
+	fmt.Printf("Wrote %d file(s)\n", len(outputs))
 	return nil
 }
 
 func (h *Handler) Check(out string, split bool) error {
+	outputs, err := h.outputFiles(out, split)
+	if err != nil {
+		return err
+	}
 	var stale []string
-	for _, output := range h.outputFiles(out, split) {
+	for _, output := range outputs {
 		existing, err := os.ReadFile(output.Path)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
@@ -244,6 +404,13 @@ func (h *Handler) Check(out string, split bool) error {
 		case !bytes.Equal(existing, output.Value):
 			stale = append(stale, fmt.Sprintf("%s: out of date", output.Path))
 		}
+	}
+	orphans, err := h.orphans(out, outputs)
+	if err != nil {
+		return err
+	}
+	for _, orphan := range orphans {
+		stale = append(stale, fmt.Sprintf("%s: orphaned", orphan))
 	}
 	if len(stale) > 0 {
 		return fmt.Errorf("%d file(s) not up to date, rerun with '--mode write' to fix:\n%s", len(stale), strings.Join(stale, "\n"))
@@ -259,7 +426,7 @@ func run(path, out, mode string, split, check bool) error {
 	if len(files) == 0 {
 		return fmt.Errorf("no CUE files found in %s", path)
 	}
-	handler := Handler{Manifests: make(map[string][]Manifest)}
+	handler := Handler{Root: path, Manifests: make(map[string][]Manifest)}
 	var errs []error
 	for _, file := range files {
 		if err := handler.parseFile(file); err != nil {

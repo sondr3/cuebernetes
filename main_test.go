@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"io/fs"
 	"os"
@@ -402,5 +403,131 @@ func TestStringifyManifests(t *testing.T) {
 	}
 	if !strings.Contains(got, "kind: OCIRepository") {
 		t.Errorf("missing second manifest")
+	}
+}
+
+func nsHandler(root string, files ...string) *Handler {
+	h := &Handler{Root: root, Manifests: make(map[string][]Manifest)}
+	for _, file := range files {
+		h.Manifests[file] = []Manifest{{Name: "ns", Value: []byte("apiVersion: v1\nkind: Namespace\n")}}
+	}
+	return h
+}
+
+func outputPaths(t *testing.T, h *Handler, out string, split bool) []string {
+	t.Helper()
+	outputs, err := h.outputFiles(out, split)
+	if err != nil {
+		t.Fatalf("outputFiles returned error: %v", err)
+	}
+	var paths []string
+	for _, output := range outputs {
+		paths = append(paths, output.Path)
+	}
+	return paths
+}
+
+func TestOutputFilesPaths(t *testing.T) {
+	dir := t.TempDir()
+	work := filepath.Join(dir, "work")
+	writeCue(t, filepath.Join(work, "apps", "a.cue"), "package kube\n")
+	writeCue(t, filepath.Join(dir, "other", "apps", "b.cue"), "package kube\n")
+	t.Chdir(work)
+	// Resolve symlinks (e.g. /tmp on macOS) so absolute paths match the cwd.
+	work, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name string
+		root string
+		file string
+		want string
+	}{
+		{"relative inside cwd", "apps", filepath.Join("apps", "a.cue"), filepath.Join("_yaml", "apps", "a.yaml")},
+		{"absolute inside cwd", filepath.Join(work, "apps"), filepath.Join(work, "apps", "a.cue"), filepath.Join("_yaml", "apps", "a.yaml")},
+		{"directory outside cwd", filepath.Join("..", "other"), filepath.Join("..", "other", "apps", "b.cue"), filepath.Join("_yaml", "apps", "b.yaml")},
+		{"file outside cwd", filepath.Join("..", "other", "apps", "b.cue"), filepath.Join("..", "other", "apps", "b.cue"), filepath.Join("_yaml", "b.yaml")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := outputPaths(t, nsHandler(tt.root, tt.file), "_yaml", false)
+			if len(got) != 1 || got[0] != tt.want {
+				t.Errorf("got %v, want [%s]", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestOrphans(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writeCue(t, filepath.Join("apps", "a.cue"), "package kube\n")
+	writeCue(t, filepath.Join("apps", "b.cue"), "package kube\n")
+	writeCue(t, filepath.Join("infra", "c.cue"), "package kube\n")
+
+	a, b, c := filepath.Join("apps", "a.cue"), filepath.Join("apps", "b.cue"), filepath.Join("infra", "c.cue")
+	if err := nsHandler("apps", a, b).Write("_yaml", false); err != nil {
+		t.Fatalf("Write returned error: %v", err)
+	}
+	if err := nsHandler("infra", c).Write("_yaml", false); err != nil {
+		t.Fatalf("Write returned error: %v", err)
+	}
+	// A hand-written file in the output directory must never be touched.
+	manual := filepath.Join("_yaml", "apps", "manual.yaml")
+	if err := os.WriteFile(manual, []byte("kind: Namespace\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// b.cue is gone: its output is orphaned.
+	h := nsHandler("apps", a)
+	if err := h.Check("_yaml", false); err == nil {
+		t.Fatal("expected Check to report the orphaned file")
+	} else if want := filepath.Join("_yaml", "apps", "b.yaml") + ": orphaned"; !strings.Contains(err.Error(), want) {
+		t.Errorf("error missing %q, got: %v", want, err)
+	} else if strings.Contains(err.Error(), "manual.yaml") || strings.Contains(err.Error(), "c.yaml") {
+		t.Errorf("unrelated files reported: %v", err)
+	}
+
+	if err := h.Write("_yaml", false); err != nil {
+		t.Fatalf("Write returned error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join("_yaml", "apps", "b.yaml")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("orphaned file was not removed: %v", err)
+	}
+	for _, keep := range []string{manual, filepath.Join("_yaml", "apps", "a.yaml"), filepath.Join("_yaml", "infra", "c.yaml")} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Errorf("%s should have been kept: %v", keep, err)
+		}
+	}
+	if err := h.Check("_yaml", false); err != nil {
+		t.Errorf("Check returned error after pruning: %v", err)
+	}
+}
+
+func TestOrphansSingleFileAndSplit(t *testing.T) {
+	t.Chdir(t.TempDir())
+	a, ab := filepath.Join("apps", "a.cue"), filepath.Join("apps", "a-b.cue")
+	writeCue(t, a, "package kube\n")
+	writeCue(t, ab, "package kube\n")
+
+	if err := nsHandler("apps", a, ab).Write("_yaml", true); err != nil {
+		t.Fatalf("Write returned error: %v", err)
+	}
+
+	// Switching a single file from split to combined output only prunes that
+	// file's split output, not its neighbours'.
+	h := nsHandler(a, a)
+	if err := h.Check("_yaml", false); err == nil {
+		t.Fatal("expected Check to report stale split output")
+	}
+	if err := h.Write("_yaml", false); err != nil {
+		t.Fatalf("Write returned error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join("_yaml", "apps", "a-ns.yaml")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("stale split file was not removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join("_yaml", "apps", "a-b-ns.yaml")); err != nil {
+		t.Errorf("neighbouring output should have been kept: %v", err)
 	}
 }

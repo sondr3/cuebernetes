@@ -23,8 +23,8 @@ go install .
 You can either render directly to KYAML (the default) or write the files back
 out to a output directory (defaults to `_yaml`). Use `--check` to verify that
 the generated files on disk are up to date with their CUE sources without
-writing anything; it exits with an error listing any missing or outdated files,
-which is useful in CI.
+writing anything; it exits with an error listing any missing, outdated or
+orphaned files, which is useful in CI.
 
 ### Example data
 
@@ -78,7 +78,7 @@ $ cuebernetes testdata/apps/podinfo.cue
 ### Written out
 
 > [!TIP]
-> If you do `--output .` it'll write the KYAML file alongside the Cue files.
+> If you do `--out .` it'll write the KYAML file alongside the Cue files.
 
 Point it at a file or directory, and it'll write those Cue manifests to the
 output directory as a 1-to-1 mapping, essentially just changing the `.cue` to
@@ -89,8 +89,20 @@ $ cuebernetes -m write testdata/apps/podinfo.cue
 Wrote 1 file(s)
 ```
 
+Output paths mirror the source paths relative to the current directory. Sources
+outside the current directory are placed relative to the file or directory you
+pointed it at instead, so nothing is ever written outside the output directory.
+
 If you want to split the exported fields in the Cue files, you can use `--split`
 to write each file to its own file instead of a multi-document one.
+
+### Orphaned files
+
+When a Cue file or field is removed or renamed, the YAML generated from it is
+left behind. `--mode write` removes such files and `--check` reports them. Only
+files that start with the `# DO NOT EDIT -- generated from` header, and that
+were generated from a source inside the path you pointed it at, are considered;
+anything else in the output directory is left alone.
 
 # License
 
